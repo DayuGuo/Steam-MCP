@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "steam-readonly-mcp",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-05-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "PUBLIC_ORIGIN": "https://steam-readonly-mcp.example" },
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }]
+}
