@@ -7,5 +7,8 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": { "PUBLIC_ORIGIN": "https://steam-readonly-mcp.example" },
+  // OAUTH_KV 的 id 属于你的 Cloudflare 账户。部署前运行
+  // `pnpm exec wrangler kv namespace create OAUTH_KV`，把打印出的 id 填到下面。
+  // 不要在这个文件里写 STEAM_WEB_API_KEY、STEAM_ID 或 MCP_ACCESS_TOKEN。
   "kv_namespaces": [{ "binding": "OAUTH_KV" }]
 }
