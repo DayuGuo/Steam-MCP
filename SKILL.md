@@ -64,7 +64,7 @@ git 如果找不到 `v0.2.0`，就停下来。告诉用户：维护者还没有�
 1. `node -v` 必须是 22.12 或更高。不够就停，请用户安装 Node.js 22 或 24。不要改仓库的引擎要求。
 2. `git --version` 要能用。
 3. pnpm 用 11.25.0，这是仓库锁定的版本。没有就运行 `corepack enable` 和 `corepack prepare pnpm@11.25.0 --activate`。不要安装 pnpm 12。
-4. 用户需要自己的 Cloudflare 账号。Workers 免费计划够用，还要能创建一个 KV 命名空间。没有账号就请他到 https://dash.cloudflare.com/sign-up 注册。wrangler 不需要全局安装，装完依赖后用 `pnpm exec wrangler whoami` 检查登录。失败的话请他在项目目录自己运行 `pnpm exec wrangler login`，在浏览器里完成，然后告诉你一声。不要让他把回调地址贴回来。
+4. 用户需要自己的 Cloudflare 账号。Workers 免费计划够用，还要能创建一个 KV 命名空间。没有账号就请他到 https://dash.cloudflare.com/sign-up 注册。这一步不要运行 wrangler，登录放在依赖装好之后。
 5. Steam Web API Key：请他打开 https://steamcommunity.com/dev/apikey 确认已经有一把，或当场注册。注册时的域名填 `localhost` 即可。不要让他把 Key 贴到对话里。
 6. 隐私：请他打开 https://steamcommunity.com/my/edit/settings ，把「游戏详情」设为公开。不公开就读不到记录。个人资料本身可以不公开。
 7. SteamID64 是 17 位数字，在 https://store.steampowered.com/account/ 的账户名下面。他稍后在终端里输入，不要贴到对话里。
@@ -78,7 +78,39 @@ pnpm test
 
 测试通过后再部署。失败就停，把错误告诉用户。不要改源码来凑过测试，除非他另外要求你修代码。
 
+然后检查 Cloudflare 登录：
+
+```bash
+pnpm exec wrangler whoami
+```
+
+失败的话请用户在项目目录自己运行 `pnpm exec wrangler login`，在浏览器里完成，然后告诉你一声。不要让他把回调地址贴回来。
+
+## 升级已经部署过的 Worker
+
+先看 `wrangler.jsonc`。如果里面已经有 KV 的 `id`，并且 `PUBLIC_ORIGIN` 已经是这个 Worker 的真实 https 地址，这是升级，不是新装。不要新建 KV，也不要改 `PUBLIC_ORIGIN`，不要再部署两次。新建命名空间会让已经连上的授权全部失效。
+
+旧版本把 SteamID 和 API Key 加密存在每次 OAuth 授权里。这一版不再读取那些记录，工具只使用 Worker 密钥。
+
+1. 保留现有的 KV `id` 和 `PUBLIC_ORIGIN`。
+2. 部署这一版代码：`pnpm run deploy`。
+3. 请用户在项目目录、在自己的终端里依次运行下面三条。你不要代跑。`STEAM_ID` 和 `STEAM_WEB_API_KEY` 必须是他以前在同意页提交的那一个账户，否则会读到另一个游戏库。Key 是 32 位十六进制，SteamID 是 17 位数字，访问令牌至少 32 个字符且没有空格。
+
+   ```bash
+   pnpm exec wrangler secret put STEAM_WEB_API_KEY
+   pnpm exec wrangler secret put STEAM_ID
+   pnpm exec wrangler secret put MCP_ACCESS_TOKEN
+   ```
+
+4. 做完就跳到「检查部署」。不要做「配置并部署」，那一节会新建 KV。
+5. 原来的 ChatGPT 访问令牌仍然有效。三个密钥设好之后，不必为了升级重新点同意。工具若说还没有可用的 Steam 账户，就是密钥还没设好或格式不对。
+6. 旧授权里仍加密保存着当时提交的 Steam 密钥，新代码不会读它们。想停用旧记录时，让用户在 ChatGPT 里断开这个插件再重新连接。不要把 KV 里的内容复制出来，也不要为了升级删除整个命名空间。
+
 ## 配置并部署
+
+下面是新安装。升级请走上一节。
+
+第一次部署时 `PUBLIC_ORIGIN` 还是示例地址，这时用 curl 会得到 404。不要把它当成部署失败。改完地址并第二次部署之后，再做「检查部署」。
 
 1. 已经登录 Cloudflare 之后创建 KV：
 

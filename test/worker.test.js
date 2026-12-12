@@ -12,10 +12,12 @@ test('Steam OAuth, bearer token, and read-only MCP tools on workerd', async t =>
   const key = 'a'.repeat(32);
   const owner = 'c'.repeat(32);
   let visible = true;
+  let steamCalls = 0;
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, scriptPath: 'dist/worker.js', compatibilityDate: '2026-05-01', compatibilityFlags: ['nodejs_compat'],
     bindings: { PUBLIC_ORIGIN: origin, STEAM_ID: steamid, STEAM_WEB_API_KEY: key, MCP_ACCESS_TOKEN: owner }, kvNamespaces: ['OAUTH_KV'],
     outboundService: async req => {
+      steamCalls += 1;
       const u = new URL(req.url);
       assert.equal(u.origin, 'https://api.steampowered.com');
       assert.equal(req.method, 'GET');
@@ -92,8 +94,10 @@ test('Steam OAuth, bearer token, and read-only MCP tools on workerd', async t =>
   assert.doesNotMatch(page, /name="key"|name="steamid"|type="password"|电脑上的程序/);
   const handle = page.match(/name="handle" value="([^"]+)"/)[1];
   const cookies = r => r.headers.getSetCookie().map(s => s.split(';')[0]).join('; ');
+  const callsBefore = steamCalls;
   const missingCookie = await send('/authorize', { method: 'POST',
     body: new URLSearchParams({ handle, decision: 'approve' }) });
+  assert.equal(steamCalls, callsBefore);
   assert.equal(missingCookie.status, 400);
   assert.match(await missingCookie.text(), /Cookie/);
   const accepted = await send('/authorize', { method: 'POST', headers: { Cookie: cookies(authorize), Origin: origin },
@@ -141,4 +145,32 @@ test('Steam OAuth, bearer token, and read-only MCP tools on workerd', async t =>
   assert.equal(viaBearer.content[0].text.includes(key), false);
   visible = false;
   assert.ok((await client.callTool({name:'get_library',arguments:{}})).isError);
+});
+
+test('missing or short owner token never authorizes', async () => {
+  const origin = 'https://steam.example';
+  const presented = 'e'.repeat(32);
+  for (const token of [undefined, '', '   ', ' '.repeat(40), 'c'.repeat(31)]) {
+    let steamCalls = 0;
+    const bindings = { PUBLIC_ORIGIN: origin };
+    if (token !== undefined) bindings.MCP_ACCESS_TOKEN = token;
+    const mf = new Miniflare(convertV4MiniflareOptions({
+      modules: true, scriptPath: 'dist/worker.js', compatibilityDate: '2026-05-01', compatibilityFlags: ['nodejs_compat'],
+      bindings, kvNamespaces: ['OAUTH_KV'],
+      outboundService: async () => { steamCalls += 1; return Response.json({}); },
+    }));
+    try {
+      const send = (init) => mf.dispatchFetch(origin + '/mcp', { method: 'POST', redirect: 'manual', ...init });
+      const authed = await send({ headers: { Authorization: 'Bearer ' + presented } });
+      assert.equal(authed.status, 401, JSON.stringify(token));
+      assert.equal((await authed.text()).includes(presented), false);
+      const shortHeader = await send({ headers: { Authorization: 'Bearer ' + 'c'.repeat(31) } });
+      assert.equal(shortHeader.status, 401);
+      const anonymous = await send();
+      assert.equal(anonymous.status, 401);
+      assert.equal(steamCalls, 0, JSON.stringify(token));
+    } finally {
+      await mf.dispose();
+    }
+  }
 });

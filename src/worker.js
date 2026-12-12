@@ -37,6 +37,7 @@ function configuredOrigin(env) {
 async function ownerAuthorized(request, env) {
   const secret = typeof env.MCP_ACCESS_TOKEN === 'string' ? env.MCP_ACCESS_TOKEN.trim() : '';
   const presented = /^Bearer ([!-~]{32,512})$/i.exec(request.headers.get('Authorization') ?? '')?.[1] ?? '';
+  // An unset, blank, or short secret must fail before any compare. Two empty values would otherwise hash equal.
   if (secret.length < 32 || !presented) return false;
   const encoded = new TextEncoder();
   const [got, want] = await Promise.all([
@@ -84,9 +85,10 @@ ${loopback}<p>读取的是这台 Worker 上已经配置的 Steam 账户。本页
     const denial = await oauth.denyConsent(request, handle);
     return new Response(null, { status: 302, headers: denial.headers });
   }
+  // Confirm the browser session before calling Steam. Otherwise anyone can POST here and spend the owner's API quota.
+  const approved = await oauth.approveConsent(request, handle);
   try { await games(accountFromEnv(env)); }
   catch (e) { return text((e instanceof SteamError ? e.message : 'Steam 暂时无法验证连接。') + ' 请回到发起连接的应用重新连接。', 400); }
-  const approved = await oauth.approveConsent(request, handle);
   const { redirectTo } = await oauth.completeAuthorization({
     request: approved.request, userId: crypto.randomUUID(), metadata: {}, scope: approved.request.scope, props: {},
   });
