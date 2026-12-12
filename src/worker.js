@@ -1,30 +1,81 @@
 import OAuthProvider, { AuthorizationError, authorizationErrorRedirect } from '@cloudflare/workers-oauth-provider';
 import { mcpHandler } from './mcp.js';
-import { games, SteamError } from './steam.js';
+import { accountFromEnv, games, SteamError } from './steam.js';
 
 const escape = text => String(text).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-const callbacks = /^https:\/\/chatgpt\.com\/(?:connector_platform_oauth_redirect|connector\/oauth\/[A-Za-z0-9_-]+)$/;
+const formPolicy = "default-src 'none'; form-action 'self' https://chatgpt.com https://claude.ai https://www.cursor.com http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'";
+const restart = '请回到发起连接的应用，重新点击连接，并在 10 分钟内提交新页面。';
+
+// Documented MCP callbacks only (checked 2026-12-12). Bearer clients do not use this list.
+function redirectAllowed(uri) {
+  if (typeof uri !== 'string' || uri.length > 2000 || /[\s\\@]/.test(uri)) return false;
+  let url;
+  try { url = new URL(uri); } catch { return false; }
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.origin === 'https://chatgpt.com') {
+    return url.pathname === '/connector_platform_oauth_redirect' || /^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(url.pathname);
+  }
+  if (url.origin === 'https://claude.ai' && url.pathname === '/api/mcp/auth_callback') return true;
+  if (url.origin === 'https://www.cursor.com' && url.pathname === '/agents/mcp/oauth/callback') return true;
+  if (url.protocol === 'cursor:' && url.hostname === 'anysphere.cursor-mcp' && url.pathname === '/oauth/callback') return true;
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname.toLowerCase();
+  const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  const loopback = host === 'localhost' || host === '::1' || host === '[::1]'
+    || (ipv4 !== null && ipv4.slice(1).every(part => Number(part) <= 255));
+  return loopback && (url.pathname === '/callback' || /^\/callback\/[A-Za-z0-9_-]+$/.test(url.pathname));
+}
+
+function configuredOrigin(env) {
+  try {
+    const configured = new URL(env.PUBLIC_ORIGIN);
+    if (configured.username || configured.password || configured.search || configured.hash || configured.pathname !== '/') return '';
+    return configured.origin;
+  } catch { return ''; }
+}
+
+async function ownerAuthorized(request, env) {
+  const secret = typeof env.MCP_ACCESS_TOKEN === 'string' ? env.MCP_ACCESS_TOKEN.trim() : '';
+  const presented = /^Bearer ([!-~]{32,512})$/i.exec(request.headers.get('Authorization') ?? '')?.[1] ?? '';
+  if (secret.length < 32 || !presented) return false;
+  const encoded = new TextEncoder();
+  const [got, want] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoded.encode(presented)),
+    crypto.subtle.digest('SHA-256', encoded.encode(secret)),
+  ]);
+  const actual = new Uint8Array(got);
+  const expected = new Uint8Array(want);
+  let diff = actual.length ^ expected.length;
+  for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
+  return diff === 0;
+}
+
+function text(body, status) {
+  return new Response(body, { status, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' } });
+}
 
 async function consent(request, env) {
   if (new URL(request.url).pathname !== '/authorize') return new Response(null, { status: 404 });
   const oauth = env.OAUTH_PROVIDER;
   if (request.method === 'GET') {
     const auth = await oauth.parseAuthRequest(request);
-    if (auth.scope.some(s => !['offline_access','read'].includes(s))) return Response.redirect(authorizationErrorRedirect(auth, 'invalid_scope'), 302);
+    if (auth.scope.some(s => !['offline_access', 'read'].includes(s))) return Response.redirect(authorizationErrorRedirect(auth, 'invalid_scope'), 302);
+    if (!redirectAllowed(auth.redirectUri)) return text('这个客户端的回调地址不在允许列表里。', 400);
     if (!auth.scope.includes('read')) auth.scope.push('read');
     const details = await oauth.describeConsent(auth);
     const { handle, headers } = await oauth.beginConsent(auth);
-    headers.set('Content-Type','text/html; charset=utf-8');
-    headers.set('Cache-Control','no-store');
-    headers.set('Referrer-Policy','no-referrer');
-    headers.set('Content-Security-Policy',"default-src 'none'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'");
+    headers.set('Content-Type', 'text/html; charset=utf-8');
+    headers.set('Cache-Control', 'no-store');
+    headers.set('Referrer-Policy', 'no-referrer');
+    headers.set('Content-Security-Policy', formPolicy);
+    const loopback = details.redirectIsLoopback
+      ? '<p><strong>这次会把访问交回你电脑上的程序。</strong>只有在你刚刚从本机客户端发起连接时才继续。</p>'
+      : '';
     return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>连接 Steam MCP</title>
-<main><h1>连接 Steam 游戏库</h1><p>授权 ${escape(details.clientName)} 读取游戏库、时长、近期游戏和成就。完成后返回 ${escape(details.redirectHost)}。</p>
-<p>本页为一次性授权，打开后 10 分钟内有效。准备好 SteamID64 和 Web API Key 后提交；若已超时，请回到 ChatGPT 的 Steam 插件重新点击连接。密钥随本次授权加密保存，用于调用 Valve API。</p>
+<main><h1>连接 Steam 游戏库</h1><p>授权 ${escape(details.clientName)} 只读游戏库、时长、近期游戏和成就。完成后返回 ${escape(details.redirectHost)}。</p>
+${loopback}<p>读取的是这台 Worker 上已经配置的 Steam 账户。本页不收集密钥。打开后 10 分钟内有效。</p>
 <form action="/authorize" method="post"><input type="hidden" name="handle" value="${escape(handle)}">
-<p><label>SteamID64（17 位）<br><input name="steamid" required pattern="[0-9]{17}" inputmode="numeric"></label> <a href="https://store.steampowered.com/account/" target="_blank" rel="noreferrer">查看我的 SteamID</a></p>
-<p><label>个人 Steam Web API Key<br><input type="password" name="key" required pattern="[a-fA-F0-9]{32}" autocomplete="off"></label> <a href="https://steamcommunity.com/dev/apikey" target="_blank" rel="noreferrer">查看或注册 Key</a></p>
-<button name="decision" value="approve">验证并允许只读访问</button> <button name="decision" value="deny" formnovalidate>取消</button></form></main></html>`, { headers });
+<button name="decision" value="approve">允许只读访问</button> <button name="decision" value="deny" formnovalidate>取消</button></form></main></html>`, { headers });
   }
   if (request.method !== 'POST') return new Response(null, { status: 405 });
   const form = await request.formData();
@@ -33,50 +84,48 @@ async function consent(request, env) {
     const denial = await oauth.denyConsent(request, handle);
     return new Response(null, { status: 302, headers: denial.headers });
   }
+  try { await games(accountFromEnv(env)); }
+  catch (e) { return text((e instanceof SteamError ? e.message : 'Steam 暂时无法验证连接。') + ' 请回到发起连接的应用重新连接。', 400); }
   const approved = await oauth.approveConsent(request, handle);
-  const steamid = String(form.get('steamid')).trim();
-  const key = String(form.get('key')).trim();
-  if (!/^\d{17}$/.test(steamid) || !/^[a-f\d]{32}$/i.test(key)) return new Response('SteamID64 或 Key 格式无效。请回到 ChatGPT 重新连接。', { status: 400 });
-  try { await games({ steamid, key }); }
-  catch (e) { return new Response((e instanceof SteamError ? e.message : 'Steam 暂时无法验证连接。') + ' 请回到 ChatGPT 重新连接。', { status: 400 }); }
-  // A supplied SteamID selects the library visible to this key. It is not a login identity.
-  const { redirectTo } = await oauth.completeAuthorization({ request: approved.request, userId: crypto.randomUUID(),
-    metadata: {}, scope: approved.request.scope, props: { steamid, key } });
+  const { redirectTo } = await oauth.completeAuthorization({
+    request: approved.request, userId: crypto.randomUUID(), metadata: {}, scope: approved.request.scope, props: {},
+  });
   approved.headers.set('Location', redirectTo);
   return new Response(null, { status: 302, headers: approved.headers });
 }
 
 const providers = new Map();
 export default {
-  fetch(request, env, ctx) {
+  async fetch(request, env, ctx) {
+    const origin = configuredOrigin(env);
     const url = new URL(request.url);
-    if (url.origin !== env.PUBLIC_ORIGIN) return new Response(null, { status: 404 });
-    if (url.pathname === '/') return Response.json({ name: 'Steam MCP', endpoint: '/mcp', access: 'read-only' });
-    if (!providers.has(url.origin)) providers.set(url.origin, new OAuthProvider({
+    if (!origin || url.origin !== origin) return text('请求的主机和 wrangler.jsonc 里的 PUBLIC_ORIGIN 不一致。请把它改成实际的 https 地址（不要路径、不要末尾斜杠），然后重新部署。', 404);
+    if (url.pathname === '/') return Response.json({ name: 'Steam MCP', endpoint: '/mcp', access: 'read-only', auth: ['bearer', 'oauth'] });
+    if (url.pathname === '/mcp' && await ownerAuthorized(request, env)) return mcpHandler.fetch(request, env, ctx);
+    if (!providers.has(origin)) providers.set(origin, new OAuthProvider({
       apiRoute: '/mcp', apiHandler: mcpHandler, defaultHandler: { async fetch(req, e) {
         try { return await consent(req, e); }
         catch (err) {
           if (!(err instanceof AuthorizationError)) throw err;
           if (err.redirectTo) return Response.redirect(err.redirectTo, 302);
-          const restart = '请在同一浏览器打开 ChatGPT 的 Steam 插件，重新点击连接，并在 10 分钟内提交新页面。';
           const reason = {
             'This authorization was not started in this browser; start again': '浏览器未带回本次授权的 Cookie，可能已超时。',
             'This authorization belongs to a different browser session; start again': '此页面属于另一次浏览器会话。',
             'This authorization expired or was already used; start again': '这次授权已过期或已提交过。',
           }[err.description] ?? '这次授权请求无效。';
-          return new Response(reason + restart, { status: 400, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' } });
+          return text(reason + restart, 400);
         }
       } },
       authorizeEndpoint: '/authorize', tokenEndpoint: '/token', clientRegistrationEndpoint: '/register',
-      clientIdMetadataDocumentEnabled: false, requiredScopes: ['read'], scopesSupported: ['read'],
-      resourceMetadata: { resource: url.origin + '/mcp', resource_name: 'Steam' },
+      clientIdMetadataDocumentEnabled: false, requiredScopes: ['read'], scopesSupported: ['read', 'offline_access'],
+      resourceMetadata: { resource: origin + '/mcp', resource_name: 'Steam' },
       clientRegistrationCallback({ clientMetadata }) {
         const uris = clientMetadata.redirect_uris;
-        if (!Array.isArray(uris) || !uris.length || !uris.every(uri => typeof uri === 'string' && callbacks.test(uri))) {
-          return { code: 'invalid_redirect_uri', description: 'Use the ChatGPT web OAuth callback.' };
+        if (!Array.isArray(uris) || !uris.length || !uris.every(item => redirectAllowed(item))) {
+          return { code: 'invalid_redirect_uri', description: 'Redirect URI is not an allowlisted MCP client callback.' };
         }
       },
     }));
-    return providers.get(url.origin).fetch(request, env, ctx);
+    return providers.get(origin).fetch(request, env, ctx);
   },
 };

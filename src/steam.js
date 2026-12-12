@@ -1,5 +1,14 @@
 export class SteamError extends Error {}
 
+export function accountFromEnv(env) {
+  const steamid = typeof env?.STEAM_ID === 'string' ? env.STEAM_ID.trim() : '';
+  const key = typeof env?.STEAM_WEB_API_KEY === 'string' ? env.STEAM_WEB_API_KEY.trim() : '';
+  if (!/^\d{17}$/.test(steamid) || !/^[a-f\d]{32}$/i.test(key)) {
+    throw new SteamError('Worker 还没有可用的 Steam 账户。请在自己的终端用 wrangler secret put 设置 STEAM_ID 和 STEAM_WEB_API_KEY，不要把密钥发给助手。');
+  }
+  return { steamid, key };
+}
+
 export async function steamRequest({ steamid, key }, endpoint, params = {}) {
   const url = new URL(endpoint, 'https://api.steampowered.com');
   const args = { steamid, ...params };

@@ -5,15 +5,16 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
-test('Steam OAuth and read-only MCP tools on workerd', async t => {
+test('Steam OAuth, bearer token, and read-only MCP tools on workerd', async t => {
   const origin = 'https://steam.example';
   const callback = 'https://chatgpt.com/connector_platform_oauth_redirect';
   const steamid = '76561198000000001';
   const key = 'a'.repeat(32);
+  const owner = 'c'.repeat(32);
   let visible = true;
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, scriptPath: 'dist/worker.js', compatibilityDate: '2026-05-01', compatibilityFlags: ['nodejs_compat'],
-    bindings: { PUBLIC_ORIGIN: origin }, kvNamespaces: ['OAUTH_KV'],
+    bindings: { PUBLIC_ORIGIN: origin, STEAM_ID: steamid, STEAM_WEB_API_KEY: key, MCP_ACCESS_TOKEN: owner }, kvNamespaces: ['OAUTH_KV'],
     outboundService: async req => {
       const u = new URL(req.url);
       assert.equal(u.origin, 'https://api.steampowered.com');
@@ -38,10 +39,33 @@ test('Steam OAuth and read-only MCP tools on workerd', async t => {
   const send = (path, init) => mf.dispatchFetch(new URL(path, origin).href, { ...init, redirect: 'manual' });
   const response = await send('/mcp', { method: 'POST' });
   assert.equal(response.status, 401);
+  const wrongBearer = await send('/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + 'd'.repeat(32) } });
+  assert.equal(wrongBearer.status, 401);
+  assert.equal((await wrongBearer.text()).includes('d'.repeat(32)), false);
+  const root = await (await send('/')).json();
+  assert.deepEqual(root, { name: 'Steam MCP', endpoint: '/mcp', access: 'read-only', auth: ['bearer', 'oauth'] });
+  const wrongHost = await mf.dispatchFetch('https://wrong.example/');
+  assert.equal(wrongHost.status, 404);
+  assert.match(await wrongHost.text(), /PUBLIC_ORIGIN/);
   const resource = await (await send('/.well-known/oauth-protected-resource/mcp')).json();
   assert.equal(resource.resource, origin + '/mcp');
-  const registered = await send('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ client_name: 'Test ChatGPT client', redirect_uris: [callback], token_endpoint_auth_method: 'none' }) });
+  const metadata = await (await send('/.well-known/oauth-authorization-server')).json();
+  assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+  assert.ok(metadata.scopes_supported.includes('read') && metadata.scopes_supported.includes('offline_access'));
+  assert.notEqual(metadata.client_id_metadata_document_supported, true);
+  const register = (name, uris) => send('/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: name, redirect_uris: uris, token_endpoint_auth_method: 'none' }) });
+  assert.equal((await register('Evil', ['https://evil.example/callback'])).status, 400);
+  assert.equal((await register('Mixed', ['https://claude.ai/api/mcp/auth_callback', 'https://evil.example/callback'])).status, 400);
+  assert.equal((await register('Claude', ['https://claude.ai/api/mcp/auth_callback'])).status, 201);
+  assert.equal((await register('Cursor', [
+    'https://www.cursor.com/agents/mcp/oauth/callback',
+    'http://localhost:8787/callback',
+    'cursor://anysphere.cursor-mcp/oauth/callback',
+  ])).status, 201);
+  const loopback = await register('Loopback', ['http://127.0.0.1:3118/callback', 'http://localhost/callback']);
+  assert.equal(loopback.status, 201);
+  const registered = await register('Test ChatGPT client', [callback]);
   assert.equal(registered.status, 201);
   const { client_id } = await registered.json();
   const verifier = 'test-verifier-for-steam-authorization-code-flow-1234567';
@@ -53,17 +77,27 @@ test('Steam OAuth and read-only MCP tools on workerd', async t => {
   const denied = await send('/authorize?' + unsupported);
   assert.equal(denied.status, 302);
   assert.equal(new URL(denied.headers.get('location')).searchParams.get('error'), 'invalid_scope');
+  const loopClient = (await loopback.json()).client_id;
+  const loopAuth = await send('/authorize?' + new URLSearchParams({ client_id: loopClient, redirect_uri: 'http://127.0.0.1:4321/callback',
+    response_type: 'code', resource: resource.resource, scope: 'read', state: 'loop', code_challenge_method: 'S256',
+    code_challenge: createHash('sha256').update('loop-verifier-for-steam-authorization-code-flow-1234567').digest('base64url') }));
+  const loopPage = await loopAuth.text();
+  assert.equal(loopAuth.status, 200, loopPage);
+  assert.match(loopPage, /电脑上的程序/);
   const authorize = await send('/authorize?' + parameters);
   assert.equal(authorize.status, 200);
-  assert.match(authorize.headers.get('Content-Security-Policy'), /form-action 'self' https:\/\/chatgpt\.com;/);
-  const handle = (await authorize.text()).match(/name="handle" value="([^"]+)"/)[1];
+  assert.match(authorize.headers.get('Content-Security-Policy'), /form-action 'self' https:\/\/chatgpt\.com https:\/\/claude\.ai https:\/\/www\.cursor\.com http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\*;/);
+  const page = await authorize.text();
+  assert.equal(page.includes(key), false);
+  assert.doesNotMatch(page, /name="key"|name="steamid"|type="password"|电脑上的程序/);
+  const handle = page.match(/name="handle" value="([^"]+)"/)[1];
   const cookies = r => r.headers.getSetCookie().map(s => s.split(';')[0]).join('; ');
   const missingCookie = await send('/authorize', { method: 'POST',
     body: new URLSearchParams({ handle, decision: 'approve' }) });
   assert.equal(missingCookie.status, 400);
   assert.match(await missingCookie.text(), /Cookie/);
   const accepted = await send('/authorize', { method: 'POST', headers: { Cookie: cookies(authorize), Origin: origin },
-    body: new URLSearchParams({ handle, decision: 'approve', steamid, key }) });
+    body: new URLSearchParams({ handle, decision: 'approve', steamid: '76561198000000002', key: 'b'.repeat(32) }) });
   assert.equal(accepted.status, 302, await accepted.text());
   const back = new URL(accepted.headers.get('location'));
   assert.equal(back.origin, 'https://chatgpt.com');
@@ -93,6 +127,18 @@ test('Steam OAuth and read-only MCP tools on workerd', async t => {
   assert.equal((await call('get_recent_games',{})).total,0);
   const locked = await call('get_achievements',{appid:20,status:'locked'});
   assert.deepEqual([locked.unlocked_count,locked.total_achievements,locked.items[0].id],[1,2,'last']);
+  const bearerTransport = new StreamableHTTPClientTransport(new URL(resource.resource), {
+    requestInit: { headers: { Authorization: 'Bearer ' + owner } },
+    fetch: (url, init) => send(String(url), init),
+  });
+  const bearer = new Client({ name: 'bearer', version: '1' });
+  await bearer.connect(bearerTransport);
+  t.after(() => bearer.close());
+  const viaBearer = await bearer.callTool({ name: 'get_library', arguments: { query: 'alp' } });
+  assert.ok(!viaBearer.isError, viaBearer.content[0].text);
+  assert.equal(JSON.parse(viaBearer.content[0].text).items[0].appid, 10);
+  assert.equal(viaBearer.content[0].text.includes(owner), false);
+  assert.equal(viaBearer.content[0].text.includes(key), false);
   visible = false;
   assert.ok((await client.callTool({name:'get_library',arguments:{}})).isError);
 });
